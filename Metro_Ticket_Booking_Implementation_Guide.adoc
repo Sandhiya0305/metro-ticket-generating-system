@@ -1,0 +1,1264 @@
+= Metro Ticket Booking - Complete Implementation Guide
+ServiceNow Studio Scoped Application - From Scratch to Deployment
+:toc:
+:toclevels: 2
+:sectnums:
+:source-highlighter: rouge
+:doctype: article
+Date: August 2026
+
+== Introduction
+
+This is the consolidated, current build guide for the Metro Ticket
+Booking ServiceNow scoped application, reflecting the actual working
+configuration as of the latest development session. This supersedes all
+earlier versions of this document.
+
+*Application scope (actual):* `x_1989394_metro_0` *All custom tables
+live under this prefix* - e.g. `x_1989394_metro_0_station_details`.
+
+*Final delivery architecture:* a dedicated Service Portal (`/metro`)
+built from Angular widgets (Landing, Book Ticket, Confirmation), backed
+directly by custom tables, with fares computed live from station
+sequence rather than a manually maintained fare table. Booking records
+are inserted directly into Metro Ticket Booking - no RITM, no Service
+Catalog dependency for the live booking flow. A legacy Service Catalog
+Item and Flow Designer flow were built earlier in the project and remain
+documented (Phases 3-7) as a parallel/reference channel, but are not the
+production path.
+
+*Known open item:* ticket confirmation email is not yet fully working.
+See ``Current Status - Email Notification'' near the end of this
+document for what has been tried and where the investigation currently
+stands.
+
+'''''
+
+== Phase 0 - Business Objectives
+
+* Digitize metro ticket booking with fast, automated, QR-based ticket
+generation.
+* Improve commuter convenience through digital ticketing.
+* Increase operational efficiency via Automated Fare Collection (AFC).
+* Promote digital payment adoption (UPI, cards, wallets).
+* Enable data-driven decisions from booking data.
+* Reduce paper usage for sustainability.
+
+'''''
+
+== Phase 1 - Application Scoping
+
+*Navigation:* System Applications > Studio
+
+[width="100%",cols="50%,50%",options="header",]
+|===
+|Step |Action
+|1 |Open Studio, click *Create Application > Create Application*
+
+|2 |Name: `Metro Ticket Booking`
+
+|3 |Accept whatever scope Studio auto-generates - in this build it
+generated `x_1989394_metro_0`
+
+|4 |Version: `1.0.0`
+
+|5 |Click *Create*
+|===
+
+____
+*Lesson learned:* Studio’s auto-generated scope prefix does not reliably
+match a manually planned name. Confirm the actual scope immediately via
+*System Definition > Applications* before writing any scripts.
+____
+
+'''''
+
+== Phase 2 - Data Architecture: Tables & Fields
+
+=== 2.1 Station Details - `x_1989394_metro_0_station_details`
+
+[width="100%",cols="25%,25%,25%,25%",options="header",]
+|===
+|Field Label |Column Name |Type |Config
+|Station Name |`station_name` |String (100) |
+
+|Station Code |`station_code` |String (10) |Unique
+
+|Line |`line` |Choice |Red / Blue / Green
+
+|Sequence Number |`sequence_number` |Integer |*Single, global,
+network-wide sequence* - see note below
+
+|Is Interchange |`is_interchange` |True/False |Default false
+
+|Zone |`zone` |Choice |Optional, unused
+
+|Status |`status` |Choice |Stored values are *lowercase*: `active` /
+`inactive`
+|===
+
+____
+*Critical field-value note:* the Status choice list stores lowercase
+values even though display labels are capitalized. Every query must use
+`gr.addQuery('status', 'active')` - lowercase - or it silently returns
+zero rows.
+____
+
+____
+*Sequence Number redesign:* originally set up as per-line position
+values. Later repurposed as a single continuous citywide sequence across
+all stations, to support live distance-based fare calculation (Phase 9).
+This is a known simplification - a real multi-line network would need
+interchange-aware graph routing to compute fares correctly between
+lines, which is out of scope for this build.
+____
+
+*Sample records (final sequence numbering):*
+
+[cols=",,,",options="header",]
+|===
+|Station Name |Code |Line |Sequence Number
+|Miyapur |MIY |Red |1
+|Ameerpet |AMP |Red |2
+|LB Nagar |LBN |Blue |3
+|Nagole |NGL |Blue |4
+|Raidurg |RDG |Blue |5
+|===
+
+=== 2.2 Passenger Type - `x_1989394_metro_0_passenger_type`
+
+[width="100%",cols="25%,25%,25%,25%",options="header",]
+|===
+|Field Label |Column Name |Type |Config
+|Type Name |`type_name` |String (40) |Adult / Child / Senior Citizen /
+Student
+
+|Discount Percent |`discount_percent` |Decimal |Applied to fare in Phase
+9’s calculation
+
+|Concession ID Required |`concession_id_required` |True/False |Default
+false
+|===
+
+____
+Mark *Type Name* as the Display field in the Dictionary, or reference
+fields pointing here render as a raw timestamp instead of the type name.
+____
+
+=== 2.3 Fare Matrix - `x_1989394_metro_0_fare_matrix` (legacy/optional)
+
+[width="100%",cols="25%,25%,25%,25%",options="header",]
+|===
+|Field Label |Column Name |Type |Config
+|Source Station |`source_station` |Reference |-> Station Details
+
+|Destination Station |`destination_station` |Reference |-> Station
+Details
+
+|Fare (Single Journey) |`fare_single_journey` |Decimal |*Actual column
+name* - not `fare_single`
+
+|Fare (Return Journey) |`fare_return` |Decimal |Unused
+
+|Distance (km) |`distance_km` |Decimal |Unused
+
+|Active |`active` |True/False |Default true
+|===
+
+____
+*Status: superseded.* This table was the original point-to-point fare
+model. It does not scale (every station pair needs an explicit row) and
+was replaced by live sequence-based fare calculation in Phase 9. The
+table and its data can remain in place harmlessly, or be repurposed
+later for promotional/override fares, but nothing in the current live
+booking flow reads from it.
+____
+
+=== 2.4 Metro Ticket Booking - `x_1989394_metro_0_metro_ticket_booking`
+
+[width="100%",cols="25%,25%,25%,25%",options="header",]
+|===
+|Field Label |Column Name |Type |Config
+|Ticket Number |`ticket_number` |String |Auto-generated by Business Rule
+(Phase 5.2)
+
+|RITM Reference |`ritm_reference` |Reference |-> Requested Item
+[sc_req_item] - legacy channel only
+
+|Requester |`requester` |Reference |-> User [sys_user]
+
+|Source Station |`source_station` |Reference |-> Station Details
+
+|Destination Station |`destination_station` |Reference |-> Station
+Details
+
+|Journey Type |`journey_type` |String |``Single'' / ``Return''
+
+|No. of Passengers |`no_of_passengers` |Integer |
+
+|Passenger Type |`passenger_type` |Reference |-> Passenger Type
+
+|Fare Amount |`fare_amount` |Decimal |
+
+|Payment Mode |`payment_mode` |Choice |UPI / Card / Wallet / Others
+
+|Payment Mode - Other |`payment_mode_other` |String |
+
+|Email |`email` |String (100) |*Added later* - explicit booking-time
+email, independent of login identity
+
+|Payment Status |`payment_status` |Choice |Pending / Success / Failed
+
+|Ticket Status |`ticket_status` |Choice |Booked / Used / Expired /
+Cancelled
+
+|QR Code Data |`qr_code_data` |String (255) |Currently unused - QR is
+generated on the fly from a URL, not stored
+
+|Booking DateTime |`booking_datetime` |Date/Time |
+
+|Validity Expiry |`validity_expiry` |Date/Time |Unused
+|===
+
+=== 2.5 Payment Transaction - `x_1989394_metro_0_payment_transaction`
+
+[cols=",,,",options="header",]
+|===
+|Field Label |Column Name |Type |Config
+|Ticket |`ticket` |Reference |-> Metro Ticket Booking
+|Transaction ID |`transaction_id` |String (100) |
+|Amount |`amount` |Decimal |
+|Mode |`mode` |Choice |UPI / Card / Wallet / Others
+|Status |`status` |Choice |Success / Failed / Pending
+|===
+
+Not currently written to by any script - reserved for a future real
+payment-gateway integration.
+
+=== 2.6 Ticket Validation Log - `x_1989394_metro_0_ticket_validation_log`
+
+[cols=",,,",options="header",]
+|===
+|Field Label |Column Name |Type |Config
+|Ticket |`ticket` |Reference |-> Metro Ticket Booking
+|Station |`station` |Reference |-> Station Details
+|Scan Type |`scan_type` |Choice |Entry / Exit
+|Timestamp |`timestamp` |Date/Time |
+|Validated By |`validated_by` |Reference |-> User [sys_user]
+|===
+
+Not yet built out - planned for a future Station Manager validation
+interface.
+
+'''''
+
+== Phase 3 - Service Catalog Item (Legacy Channel)
+
+Built early in the project as the original booking interface. Superseded
+by the Service Portal widget flow (Phase 8 onward) after repeated
+`GlideModal`/Service-Portal-sandbox failures. Documented here for
+completeness; not the production path.
+
+*Navigation:* Service Catalog > Catalog Definitions > Maintain Items >
+New
+
+* Name: `Book A Metro Ticket`, Catalog: `Service Catalog`, Category:
+`Services`
+
+13 variables were configured (Starting From, Going To, Type of Journey,
+No of Passengers, Passenger Type, Amount for Single/Return Journey,
+Travel Date, Mode of Payment, Enter Payment Mode, Mobile Number, Email,
+and an initial ``What do you want to do today?'' selector). The ``What
+do you want to do today?'' field and its Recharge Metro Card option were
+later identified as dead - no such feature was ever built - and removed
+entirely in the redesigned Book Ticket widget (Phase 10).
+
+'''''
+
+== Phase 4 - Catalog UI Policy (Legacy Channel)
+
+Mode of Payment = Others -> shows Enter Payment Mode. Superseded by an
+Angular `ng-if` conditional in the Book Ticket widget (Phase 10), which
+achieves the same behavior natively.
+
+'''''
+
+== Phase 5 - Business Rules
+
+=== 5.1 Fare Matrix - Auto-Mirror Reverse Route (legacy/optional)
+
+Table: `x_1989394_metro_0_fare_matrix` - Before - Insert only
+
+[source,javascript]
+----
+(function executeRule(current, previous) {
+    if (current.operation() != 'insert') return;
+
+    var existing = new GlideRecord('x_1989394_metro_0_fare_matrix');
+    existing.addQuery('source_station', current.destination_station);
+    existing.addQuery('destination_station', current.source_station);
+    existing.query();
+
+    if (!existing.next()) {
+        var mirror = new GlideRecord('x_1989394_metro_0_fare_matrix');
+        mirror.initialize();
+        mirror.source_station = current.destination_station;
+        mirror.destination_station = current.source_station;
+        mirror.fare_single_journey = current.fare_single_journey;
+        mirror.fare_return = current.fare_return;
+        mirror.distance_km = current.distance_km;
+        mirror.active = current.active;
+        mirror.insert();
+    }
+})(current, previous);
+----
+
+Note the field name `fare_single_journey`, not `fare_single` - this
+table’s actual column name, discovered after a debugging cycle
+documented in the Appendix.
+
+=== 5.2 Metro Ticket Booking - Auto-Generate Ticket Number
+
+Table: `x_1989394_metro_0_metro_ticket_booking` - Before - Insert only
+
+[source,javascript]
+----
+(function executeRule(current, previous) {
+    if (current.operation() != 'insert') return;
+
+    if (current.ticket_number.nil()) {
+        var gr = new GlideRecord('x_1989394_metro_0_metro_ticket_booking');
+        gr.query();
+        var nextNumber = gr.getRowCount() + 1;
+        current.ticket_number = 'MTK' + ('00000' + nextNumber).slice(-5);
+    }
+})(current, previous);
+----
+
+Confirmed working - every booking through the live widget flow gets a
+sequential `MTK#####` number automatically.
+
+'''''
+
+== Phase 6-7 - Legacy Catalog Client Scripts & Flow Designer
+
+The original Script Include (`FareCalculatorAjax`, Fare-Matrix-driven),
+a pair of Catalog Client Scripts (fare calculation on change, QR
+generation on submit), and a Flow Designer flow (`Metro Project`, Get
+Catalog Variables -> Create Record) were built for the Service Catalog
+channel. The QR generation script’s use of `GlideModal` failed in
+Service Portal (`ReferenceError: GlideModal is not defined`), and a
+`window.open()` fallback also failed (`window` is null inside the
+Service Portal client-script sandbox). This is what triggered the
+architecture pivot to Service Portal widgets, documented from Phase 8
+onward. These legacy artifacts remain in the instance but are not part
+of the live booking path.
+
+'''''
+
+== Phase 8 - Architecture: Custom Service Portal
+
+....
+/metro  (dedicated Service Portal)
+   Landing Widget  ->  Book Ticket Widget  ->  Confirmation Widget
+   (station search)    (form + live fare calc)  (ticket details + QR)
+....
+
+Booking records are inserted directly into Metro Ticket Booking from the
+Book Ticket widget’s server script - no RITM.
+
+=== Portal & Pages
+
+*Navigation:* Service Portal > Portals > New
+
+[cols=",",options="header",]
+|===
+|Field |Value
+|Title |Metro Ticket Booking
+|URL Suffix |`metro`
+|===
+
+*Navigation:* Service Portal > Pages > New (one per page)
+
+____
+*Critical lesson:* Service Portal auto-generates each Page’s ID from its
+Title using its own rules - it does not reliably match a hand-typed
+guess. ``Book Metro Ticket'' became `book_metro_ticket`, not
+`metro-book-ticket`. *Always open the page record and read the actual ID
+field* before wiring any `?id=...` redirect. This broke Landing -> Book
+Ticket navigation once already in this build.
+____
+
+Confirmed actual Page IDs in this build: `book_metro_ticket` (Book
+Ticket page). Confirm Landing and Confirmation page IDs the same way
+before relying on them - they are referenced as `metro_confirmation` in
+the current widget scripts below, matching what testing has been using.
+
+'''''
+
+== Phase 9 - Fare Calculation Redesign
+
+The original Fare Matrix point-to-point model required an explicit row
+per station pair - with 5 stations, most non-Ameerpet routes returned
+``Fare not defined for the selected route'' because they were never
+entered. Rather than keep adding pairs manually (10 pairs for 5
+stations, growing quadratically), fare calculation was redesigned to
+compute live from each station’s *Sequence Number*.
+
+*Formula:* `Fare = BASE_FARE + (stations_between x RATE_PER_STATION)`,
+with `BASE_FARE = 15`, `RATE_PER_STATION = 8`, then adjusted by the
+selected Passenger Type’s `discount_percent`.
+
+This logic now lives directly in the Book Ticket widget’s server script
+(Phase 10) rather than a separate Script Include, since the widget is
+the only consumer.
+
+'''''
+
+== Phase 10 - Book Ticket Widget (current, final version)
+
+*Navigation:* Service Portal > Widgets > `Metro Book Ticket`
+
+Functional notes from the build: - The original ``What do you want to do
+today?'' field (Recharge Metro Card / Book QR Ticket) was removed -
+Recharge Metro Card was never a real feature, and every booking is
+implicitly a QR ticket booking. - Fare only calculates once Source,
+Destination, Journey Type, *and Passenger Type* are all selected -
+Passenger Type genuinely affects the fare via its discount percentage. -
+Travel Date cannot be in the past - enforced both client-side (date
+picker `min` attribute) and server-side (a real security boundary, since
+client-side restrictions can be bypassed). - An explicit Email field was
+added so the confirmation notification is not dependent on the logged-in
+user’s profile email. - The widget reads `source`/`destination` URL
+parameters so the Landing page’s route search can pre-fill the form.
+
+=== HTML Template
+
+[source,html]
+----
+<div class="booking-card">
+  <h2>Book Your Metro Ticket</h2>
+
+  <div class="form-row">
+    <label>Starting From</label>
+    <select class="form-control" ng-model="c.data.form.source" ng-change="c.calculateFare()">
+      <option value="">Select station</option>
+      <option ng-repeat="s in c.data.stations" value="{{s.sys_id}}">{{s.name}}</option>
+    </select>
+  </div>
+
+  <div class="form-row">
+    <label>Going To</label>
+    <select class="form-control" ng-model="c.data.form.destination" ng-change="c.calculateFare()">
+      <option value="">Select station</option>
+      <option ng-repeat="s in c.data.stations" value="{{s.sys_id}}">{{s.name}}</option>
+    </select>
+  </div>
+
+  <div ng-if="c.errorMsg" class="error-msg">{{c.errorMsg}}</div>
+
+  <div class="form-row">
+    <label>No. of Passengers</label>
+    <input type="number" class="form-control" ng-model="c.data.form.passengers" min="1" ng-change="c.calculateFare()"/>
+  </div>
+
+  <div class="form-row">
+    <label>Type of Journey</label>
+    <select class="form-control" ng-model="c.data.form.journeyType" ng-change="c.calculateFare()">
+      <option value="">Select</option>
+      <option value="1">Single</option>
+      <option value="2">Return</option>
+    </select>
+  </div>
+
+  <div class="form-row">
+    <label>Passenger Type</label>
+    <select class="form-control" ng-model="c.data.form.passengerType" ng-change="c.calculateFare()">
+      <option value="">Select passenger type</option>
+      <option ng-repeat="p in c.data.passengerTypes" value="{{p.sys_id}}">{{p.name}}</option>
+    </select>
+  </div>
+
+  <div class="form-row fare-display">
+    Fare: Rs. {{c.data.form.fareAmount || '--'}}
+  </div>
+
+  <div class="form-row">
+    <label>Travel Date</label>
+    <input type="date" class="form-control" ng-model="c.data.form.travelDate" min="{{c.todayDate}}"/>
+  </div>
+
+  <div class="form-row">
+    <label>Mode of Payment</label>
+    <select class="form-control" ng-model="c.data.form.paymentMode">
+      <option value="UPI">UPI</option>
+      <option value="Card">Card</option>
+      <option value="Wallet">Wallet</option>
+      <option value="Others">Others</option>
+    </select>
+  </div>
+
+  <div class="form-row" ng-if="c.data.form.paymentMode === 'Others'">
+    <label>Enter Payment Mode</label>
+    <input type="text" class="form-control" ng-model="c.data.form.paymentModeOther"/>
+  </div>
+
+  <div class="form-row">
+    <label>Mobile Number</label>
+    <input type="text" class="form-control" ng-model="c.data.form.mobileNumber"/>
+  </div>
+
+  <div class="form-row">
+    <label>Email</label>
+    <input type="email" class="form-control" ng-model="c.data.form.email"/>
+  </div>
+
+  <button class="submit-btn" ng-click="c.submitBooking()" ng-disabled="c.submitting">
+    {{c.submitting ? 'Booking...' : 'Book Ticket'}}
+  </button>
+</div>
+----
+
+=== CSS (SCSS)
+
+[source,css]
+----
+.booking-card {
+  max-width: 500px; margin: 40px auto; background: #fff;
+  padding: 30px; border-radius: 12px; box-shadow: 0 6px 20px rgba(0,0,0,0.1);
+}
+.form-row { margin-bottom: 16px; }
+.form-row label { display: block; margin-bottom: 6px; font-weight: bold; font-size: 14px; }
+.fare-display { background: #eef7f9; padding: 10px; border-radius: 6px; font-size: 15px; }
+.submit-btn {
+  width: 100%; padding: 12px; background: #17a2b8; color: #fff;
+  border: none; border-radius: 6px; font-size: 16px; cursor: pointer;
+}
+.submit-btn[disabled] { opacity: 0.6; cursor: not-allowed; }
+.error-msg { color: #c0392b; font-size: 13px; margin-bottom: 10px; }
+----
+
+=== Server Script
+
+[source,javascript]
+----
+(function() {
+    data.form = data.form || {};
+
+    if (!input) {
+        var prefSource = $sp.getParameter('source');
+        var prefDestination = $sp.getParameter('destination');
+        if (prefSource) data.form.source = prefSource;
+        if (prefDestination) data.form.destination = prefDestination;
+    }
+
+    data.stations = [];
+    var gr = new GlideRecord('x_1989394_metro_0_station_details');
+    gr.addQuery('status', 'active');
+    gr.orderBy('station_name');
+    gr.query();
+    while (gr.next()) {
+        data.stations.push({ sys_id: gr.getUniqueValue(), name: gr.getValue('station_name') });
+    }
+
+    data.passengerTypes = [];
+    var gr2 = new GlideRecord('x_1989394_metro_0_passenger_type');
+    gr2.query();
+    while (gr2.next()) {
+        data.passengerTypes.push({ sys_id: gr2.getUniqueValue(), name: gr2.getValue('type_name') });
+    }
+
+    if (input) {
+
+        if (input.action == 'calculate_fare') {
+            var result = {};
+
+            if (!input.source || !input.destination || !input.journeyType || !input.passengerType) {
+                result.error = null;
+                data.fareResult = result;
+            } else if (input.source === input.destination) {
+                result.error = 'Starting and destination stations cannot be the same';
+                data.fareResult = result;
+            } else {
+                var srcGr = new GlideRecord('x_1989394_metro_0_station_details');
+                var destGr = new GlideRecord('x_1989394_metro_0_station_details');
+                var passengerGr = new GlideRecord('x_1989394_metro_0_passenger_type');
+
+                if (!srcGr.get(input.source) || !destGr.get(input.destination)) {
+                    result.error = 'Invalid station selected';
+                } else {
+                    var BASE_FARE = 15;
+                    var RATE_PER_STATION = 8;
+                    var numPassengers = parseInt(input.passengers, 10) || 1;
+
+                    var stationsBetween = Math.abs(srcGr.getValue('sequence_number') - destGr.getValue('sequence_number'));
+                    var singleFare = BASE_FARE + (stationsBetween * RATE_PER_STATION);
+
+                    if (passengerGr.get(input.passengerType)) {
+                        var discount = parseFloat(passengerGr.getValue('discount_percent')) || 0;
+                        singleFare = singleFare - (singleFare * discount / 100);
+                    }
+
+                    if (input.journeyType == '1') {
+                        result.fare = numPassengers * singleFare;
+                    } else if (input.journeyType == '2') {
+                        result.fare = 2 * (numPassengers * singleFare);
+                    }
+                }
+                data.fareResult = result;
+            }
+        }
+
+        if (input.action == 'submit_booking') {
+
+            var todayGdt = new GlideDateTime();
+            var travelGdt = new GlideDateTime(input.travelDate + ' 00:00:00');
+
+            if (travelGdt.getNumericValue() < todayGdt.getNumericValue() - (24 * 60 * 60 * 1000)) {
+                data.newTicketId = null;
+                data.error = 'Travel date cannot be in the past';
+                return;
+            }
+
+            var bgr = new GlideRecord('x_1989394_metro_0_metro_ticket_booking');
+            bgr.initialize();
+            bgr.requester = gs.getUserID();
+            bgr.source_station = input.source;
+            bgr.destination_station = input.destination;
+            bgr.journey_type = (input.journeyType == '1') ? 'Single' : 'Return';
+            bgr.no_of_passengers = input.passengers;
+            bgr.passenger_type = input.passengerType;
+            bgr.fare_amount = input.fareAmount;
+            bgr.payment_mode = input.paymentMode;
+            bgr.payment_mode_other = input.paymentModeOther;
+            bgr.email = input.email;
+            bgr.payment_status = 'Pending';
+            bgr.ticket_status = 'Booked';
+            bgr.booking_datetime = new GlideDateTime();
+
+            var newSysId = bgr.insert();
+            data.newTicketId = newSysId;
+        }
+    }
+})();
+----
+
+=== Client Controller
+
+[source,javascript]
+----
+api.controller = function($scope, $window) {
+  var c = this;
+  c.data.form = c.data.form || {};
+  if (!c.data.form.passengers) c.data.form.passengers = 1;
+  c.errorMsg = '';
+  c.submitting = false;
+
+  var today = new Date();
+  c.todayDate = today.getFullYear() + '-' +
+    String(today.getMonth() + 1).padStart(2, '0') + '-' +
+    String(today.getDate()).padStart(2, '0');
+
+  c.calculateFare = function() {
+    var f = c.data.form;
+    c.errorMsg = '';
+
+    if (!f.source || !f.destination || !f.journeyType || !f.passengerType) {
+      f.fareAmount = null;
+      return;
+    }
+
+    c.server.get({
+      action: 'calculate_fare',
+      source: f.source,
+      destination: f.destination,
+      journeyType: f.journeyType,
+      passengers: f.passengers || 1,
+      passengerType: f.passengerType
+    }).then(function(response) {
+      var result = response.data.fareResult;
+      if (result.error) {
+        c.errorMsg = result.error;
+        f.fareAmount = null;
+      } else {
+        f.fareAmount = result.fare;
+      }
+    });
+  };
+
+  c.submitBooking = function() {
+    var f = c.data.form;
+    c.errorMsg = '';
+
+    if (!f.source || !f.destination || !f.journeyType || !f.passengerType || !f.paymentMode || !f.mobileNumber || !f.email) {
+      c.errorMsg = 'Please fill all required fields';
+      return;
+    }
+    if (!f.travelDate) {
+      c.errorMsg = 'Please select a travel date';
+      return;
+    }
+    if (f.travelDate < c.todayDate) {
+      c.errorMsg = 'Travel date cannot be in the past';
+      return;
+    }
+    if (!f.fareAmount) {
+      c.errorMsg = 'Fare could not be calculated for this route';
+      return;
+    }
+
+    c.submitting = true;
+
+    c.server.get({
+      action: 'submit_booking',
+      source: f.source,
+      destination: f.destination,
+      journeyType: f.journeyType,
+      passengers: f.passengers || 1,
+      passengerType: f.passengerType,
+      fareAmount: f.fareAmount,
+      paymentMode: f.paymentMode,
+      paymentModeOther: f.paymentModeOther || '',
+      travelDate: f.travelDate,
+      mobileNumber: f.mobileNumber,
+      email: f.email
+    }).then(function(response) {
+      c.submitting = false;
+
+      if (response.data.error) {
+        c.errorMsg = response.data.error;
+        return;
+      }
+
+      var ticketId = response.data.newTicketId;
+      $window.location.assign('/metro?id=metro_confirmation&ticket=' + ticketId);
+    });
+  };
+
+  if (c.data.form.source && c.data.form.destination) {
+    c.calculateFare();
+  }
+};
+----
+
+'''''
+
+== Phase 11 - Landing Widget
+
+*Navigation:* Service Portal > Widgets > `Metro Landing Hero`
+
+=== HTML Template
+
+[source,html]
+----
+<div class="metro-hero">
+  <h1>Book Your Metro Journey</h1>
+  <p>Fast, digital, QR-based ticketing across the city</p>
+</div>
+
+<div class="search-card">
+  <h2>Find Your Route</h2>
+
+  <div class="search-row">
+    <select class="form-control" ng-model="c.fromStation">
+      <option value="">From Station</option>
+      <option ng-repeat="s in c.data.stations" value="{{s.sys_id}}">{{s.name}}</option>
+    </select>
+    <button class="swap-btn" ng-click="c.swapStations()">Swap</button>
+    <select class="form-control" ng-model="c.toStation">
+      <option value="">To Station</option>
+      <option ng-repeat="s in c.data.stations" value="{{s.sys_id}}">{{s.name}}</option>
+    </select>
+  </div>
+
+  <div ng-if="c.errorMsg" class="error-msg">{{c.errorMsg}}</div>
+
+  <button class="search-btn" ng-click="c.searchTrains()">Search &amp; Book</button>
+</div>
+----
+
+=== CSS (SCSS)
+
+[source,css]
+----
+.metro-hero {
+  background: linear-gradient(135deg, #1e3c72, #2a5298);
+  color: #fff;
+  padding: 60px 40px 120px 40px;
+  text-align: center;
+}
+.search-card {
+  background: #fff;
+  max-width: 500px;
+  margin: -70px auto 0 auto;
+  padding: 30px;
+  border-radius: 12px;
+  box-shadow: 0 10px 30px rgba(0,0,0,0.2);
+}
+.search-row { display: flex; align-items: center; gap: 10px; margin-bottom: 16px; }
+.swap-btn {
+  background: #e74c3c; color: #fff; border: none; border-radius: 50%;
+  width: 32px; height: 32px; cursor: pointer;
+}
+.search-btn {
+  width: 100%; padding: 12px; background: #17a2b8; color: #fff;
+  border: none; border-radius: 6px; font-size: 16px; cursor: pointer;
+}
+.error-msg { color: #c0392b; margin-bottom: 10px; }
+----
+
+=== Server Script
+
+[source,javascript]
+----
+(function() {
+    data.stations = [];
+    var gr = new GlideRecord('x_1989394_metro_0_station_details');
+    gr.addQuery('status', 'active');
+    gr.orderBy('station_name');
+    gr.query();
+    while (gr.next()) {
+        data.stations.push({
+            sys_id: gr.getUniqueValue(),
+            name: gr.getValue('station_name')
+        });
+    }
+})();
+----
+
+=== Client Controller
+
+[source,javascript]
+----
+api.controller = function($scope, $window) {
+  var c = this;
+  c.fromStation = '';
+  c.toStation = '';
+  c.errorMsg = '';
+
+  c.swapStations = function() {
+    var temp = c.fromStation;
+    c.fromStation = c.toStation;
+    c.toStation = temp;
+  };
+
+  c.searchTrains = function() {
+    if (!c.fromStation || !c.toStation) {
+      c.errorMsg = 'Please select both From and To stations';
+      return;
+    }
+    if (c.fromStation === c.toStation) {
+      c.errorMsg = 'Starting and destination stations cannot be the same';
+      return;
+    }
+    c.errorMsg = '';
+
+    var targetUrl = '/metro?id=book_metro_ticket&source=' + c.fromStation + '&destination=' + c.toStation;
+    $window.location.assign(targetUrl);
+  };
+};
+----
+
+____
+*Lesson learned:* `$window.location.href = '...'` (plain property
+assignment) was unreliable inside the Angular digest cycle - some
+navigations silently didn’t happen. `$window.location.assign()` with a
+full path reliably forces real browser navigation.
+____
+
+'''''
+
+== Phase 12 - Confirmation Widget
+
+*Navigation:* Service Portal > Widgets > `Metro Confirmation`
+
+=== HTML Template
+
+[source,html]
+----
+<div class="confirm-card" ng-if="c.data.ticket.ticketNumber">
+  <h2>Ticket Confirmed</h2>
+  <div class="detail-row"><strong>Ticket Number:</strong> {{c.data.ticket.ticketNumber}}</div>
+  <div class="detail-row"><strong>From:</strong> {{c.data.ticket.source}}</div>
+  <div class="detail-row"><strong>To:</strong> {{c.data.ticket.destination}}</div>
+  <div class="detail-row"><strong>Journey:</strong> {{c.data.ticket.journeyType}}</div>
+  <div class="detail-row"><strong>Fare:</strong> Rs. {{c.data.ticket.fare}}</div>
+  <div class="detail-row"><strong>Status:</strong> {{c.data.ticket.status}}</div>
+
+  <img class="qr" ng-src="{{c.qrImageUrl}}" width="220" height="220"/>
+  <a class="qr-link" ng-href="{{c.qrImageUrl}}" target="_blank" rel="noopener">Open QR in new tab (save/screenshot from there)</a>
+  <p>Scan this QR code at the station gate.</p>
+</div>
+
+<div class="confirm-card" ng-if="!c.data.ticket.ticketNumber">
+  <p>Ticket not found. Please check your booking confirmation link.</p>
+</div>
+----
+
+=== CSS (SCSS)
+
+[source,css]
+----
+.confirm-card {
+  max-width: 420px; margin: 40px auto; background: #fff;
+  padding: 30px; border-radius: 12px; box-shadow: 0 6px 20px rgba(0,0,0,0.1);
+  text-align: center;
+}
+.confirm-card h2 { color: #17a2b8; }
+.detail-row { text-align: left; margin: 10px 0; font-size: 15px; }
+.detail-row strong { display: inline-block; width: 140px; }
+img.qr { margin-top: 20px; border: 1px solid #eee; border-radius: 8px; }
+.qr-link { display: block; margin-top: 10px; color: #17a2b8; font-size: 14px; }
+----
+
+=== Server Script
+
+[source,javascript]
+----
+(function() {
+    var ticketId = $sp.getParameter('ticket');
+    data.ticket = {};
+
+    if (ticketId) {
+        var gr = new GlideRecord('x_1989394_metro_0_metro_ticket_booking');
+        if (gr.get(ticketId)) {
+            data.ticket.ticketNumber = gr.getValue('ticket_number');
+            data.ticket.source = gr.source_station.getDisplayValue();
+            data.ticket.destination = gr.destination_station.getDisplayValue();
+            data.ticket.journeyType = gr.getValue('journey_type');
+            data.ticket.fare = gr.getValue('fare_amount');
+            data.ticket.status = gr.getValue('ticket_status');
+            data.ticket.qrData = 'https://example.com/ticket?id=' + ticketId;
+        }
+    }
+})();
+----
+
+____
+*Pre-launch action item:* `https://example.com/ticket?id=...` is a
+placeholder. Before go-live, point this at a real ticket-validation
+endpoint, or encode the ticket number/sys_id directly as the QR payload
+if no separate validation service exists yet.
+____
+
+=== Client Controller
+
+[source,javascript]
+----
+api.controller = function($scope) {
+  var c = this;
+  c.qrImageUrl = c.data.ticket.qrData
+    ? 'https://api.qrserver.com/v1/create-qr-code/?size=220x220&data=' + encodeURIComponent(c.data.ticket.qrData)
+    : '';
+};
+----
+
+'''''
+
+== Phase 13 - Role-Based Access Control (ACLs)
+
+At one point in the build, *zero ACLs existed* on any custom table -
+every test had been run as `admin`, which bypasses ACLs entirely,
+masking the gap. This was caught and closed before deployment.
+
+=== Metro Ticket Booking
+
+[width="100%",cols="25%,25%,25%,25%",options="header",]
+|===
+|ACL |Operation |Condition |Role required
+|Create |`create` |none |`sc_user`
+
+|Read |`read` |`current.requester is javascript:gs.getUserID()`
+|`sc_user`
+
+|Write / Delete |`write`, `delete` |none |`x_1989394_metro_0.admin`
+|===
+
+The self-only Read condition is the important one - without it, any
+logged-in user could view any other passenger’s ticket by
+guessing/incrementing sys_ids in the confirmation URL. Admins bypass all
+ACLs by default.
+
+=== Station Details / Passenger Type / Fare Matrix
+
+[width="100%",cols="50%,50%",options="header",]
+|===
+|Operation |Access
+|Read |`sc_user` - *must stay public read*, since the widgets query
+these tables on behalf of any visitor for dropdown data; a self-only
+condition here would break the dropdowns
+
+|Create / Write / Delete |Admin only
+|===
+
+=== Payment Transaction / Ticket Validation Log
+
+[width="100%",cols="50%,50%",options="header",]
+|===
+|Operation |Access
+|All |Admin / `x_1989394_metro_0.station_manager` only - not written to
+by end users at all in the current build
+|===
+
+'''''
+
+== Phase 14 - Testing
+
+=== Portal flow test
+
+[arabic]
+. `/metro` -> Landing widget renders with populated station dropdowns
+. Select From/To, Search & Book -> redirects to Book Ticket page with
+those stations pre-filled
+. Fill remaining fields - fare updates live on Journey Type / Passenger
+Type / passenger count change
+. Submit -> redirects to Confirmation page with ticket details and a
+rendered QR image
+. Metro Ticket Booking table shows the new record with an auto-generated
+Ticket Number
+
+=== Validation checks confirmed working
+
+* Same-station selection blocked with inline error (client and server
+side)
+* Route with no computable fare blocked with inline error
+* Past travel dates blocked in the date picker AND rejected server-side
+even if bypassed
+* Mandatory fields (including Email, added later) enforced before submit
+
+=== Non-admin user test (important, done late in the build)
+
+Every test up to a certain point had been run as `admin`, which bypasses
+ACLs - meaning the app had never actually been exercised the way a real
+passenger would experience it. Once ACLs were added, a full booking pass
+was re-run logged in as a plain `sc_user` account to confirm Create/Read
+access worked as designed.
+
+'''''
+
+== Phase 15 - Deployment Checklist (in progress)
+
+* ☒ All 6 tables created with fields and sample/master data
+* ☒ Landing, Book Ticket, and Confirmation widgets built and
+functionally tested
+* ☒ Sequence-based fare calculation working, including passenger
+discount
+* ☒ Date validation (client + server) working
+* ☒ ACLs created and verified with a non-admin test user
+* ☐ Ticket confirmation email - *in progress, see below*
+* ☐ Legacy Catalog/Flow Designer channel - decide whether to keep,
+deactivate, or remove
+* ☐ Update Set capturing all scoped + global artifacts
+* ☐ Promote to Test instance, re-run full test pass
+* ☐ UAT sign-off
+* ☐ Promote to Production
+* ☐ Replace placeholder QR data URL with a real endpoint
+
+'''''
+
+== Current Status - Email Notification (open item)
+
+The ticket confirmation email is not yet successfully delivering. This
+has been an extended debugging effort; documenting what’s been tried so
+the next session doesn’t repeat it.
+
+=== What’s confirmed working
+
+* The Metro Ticket Booking record itself is created correctly and
+reliably, including the `email` field populated from the booking form.
+* A Business Rule (`Send Ticket Confirmation Email`, table
+`x_1989394_metro_0_metro_ticket_booking`, `after` insert) does fire
+correctly and reliably - confirmed via `gs.info()` debug logging visible
+in `syslog.list`.
+
+=== What’s been tried and failed, with root cause where known
+
+[width="100%",cols="50%,50%",options="header",]
+|===
+|Attempt |Result
+|`GlideEmailOutbound` with `email.save()`
+|`Cannot find function save in object com.glide.notification.outbound.ScopedEmailOutbound`
+- `.save()` does not exist in the scoped API
+
+|`GlideEmailOutbound` with `email.setHtmlBody()` + `.send()`
+|`Cannot find function setContentType in object ...ScopedEmailOutbound`
+- `setContentType()` does not exist either
+
+|`GlideEmailOutbound` with `.setBody()` (no `setContentType`) +
+`.send()`
+|`Cannot find function send in object com.glide.notification.outbound.ScopedEmailOutbound`
+- *`.send()` also does not exist*
+
+|Direct `GlideRecord('sys_email')` insert, bypassing
+`GlideEmailOutbound` entirely |Not yet confirmed successful - last
+attempted fix before pausing to write this documentation
+
+|Standard Notification record (`sysevent_email_action`) with
+Users/Groups in fields = Requester |Works, but only ever sends to the
+logged-in user’s profile email (fine for admin-only testing, not
+suitable once a typed booking-time email address is required)
+
+|Notification with a plain string field selected under ``Users/Groups in
+fields'' |Not selectable - that picker only accepts fields that
+reference `sys_user`/`sys_user_group`, not a plain String field
+
+|Notification ``Advanced''/script-based recipient addressing |This
+instance’s Notification form did not expose a scriptable recipient field
+the way expected - only an ``Email Access Restrictions'' related list
+was found under Advanced view
+|===
+
+=== Most promising remaining approach (not yet completed)
+
+Route through a custom *Event* (`x_1989394_metro_0.ticket_booked`,
+queued via `gs.eventQueue()` from the Business Rule, passing the typed
+email as an event parameter) into a standard Notification triggered on
+that event, using the *``Event parm 1 contains recipient''* option on
+the Who Will Receive tab - this lets a Notification send to an arbitrary
+string email address without needing `GlideEmailOutbound` scripting at
+all. This was in progress when documentation work paused; picking up
+here is the recommended next step.
+
+=== Working reference: earlier admin-only notification
+
+For context, a simpler Notification (recipient = Requester field, no
+custom email) did successfully log real `sys_email` records early in
+this project (visible under System Logs > Emails, subjects ``Your Metro
+Ticket - MTK00003'' through ``MTK00006''), proving outbound email
+delivery itself works fine on this instance. The difficulty is entirely
+about getting a *typed, booking-time email address* as the recipient
+rather than the logged-in user’s own profile email.
+
+'''''
+
+== Appendix A - Troubleshooting Log
+
+[width="100%",cols="20%,20%,20%,20%,20%",options="header",]
+|===
+|# |Issue |Symptom |Root Cause |Fix
+|1 |Escaped underscores on paste |``Invalid character (1127)'' in script
+editor |Copying from rendered markdown/chat escapes `_` as `\_` |Clear
+field, paste into plain text editor first, strip `\_` to `_`
+
+|2 |XML entity error in UI Page script |``The reference to entity `data`
+must end with the `;` delimiter'' |Jelly pages are parsed as XML; raw
+`&` in a URL string is read as an entity start |Wrap script in
+`<![CDATA[ ... ]]>`, or escape `&` as `&amp;`
+
+|3 |`GlideModal is not defined` |JS error on catalog onSubmit script in
+Service Portal |`GlideModal` is classic-UI-only, not available in
+Service Portal |Do not use `GlideModal` in Service-Portal-rendered
+contexts
+
+|4 |`Cannot read properties of null (reading 'open')` |JS error on
+`window.open()` in a catalog client script in Service Portal |Portal’s
+isolated client-script sandbox exposes no real `window` object |Move the
+interaction into a proper widget, where `$window` is correctly injected
+
+|5 |Reference field shows a timestamp instead of a name |Passenger Type
+displays a creation timestamp |No field on Passenger Type was marked as
+the Display field |Mark `type_name` as Display in the Dictionary
+
+|6 |Duplicate choice options, one auto-selected |``None''/``UPI''
+appears twice, pre-selected |A variable’s Default Value didn’t exactly
+match any of its own Question Choices |Clear or correct the Default
+Value
+
+|7 |Empty dropdown despite records existing |GlideRecord query returns 0
+rows silently |Choice field’s stored value is lowercase (`active`) while
+the query used the label (`Active`) |Always confirm the actual stored
+value via the Choice List, not the display label
+
+|8 |Every script fails with ``invalid table name''
+|`GlideRecord.addQuery() - invalid table name: x_metro_ticketing_...`
+|Planned scope prefix (`x_metro_ticketing`) differed from Studio’s
+actual auto-generated prefix (`x_1989394_metro_0`) |Confirm the real
+scope via System Definition > Applications immediately after app
+creation
+
+|9 |Landing page doesn’t navigate to booking page |Clicking Search &
+Book does nothing, or URL changes but page doesn’t update |Service
+Portal auto-generates each page’s ID from its Title using its own rules
+|Open each Page record and read its actual ID field before wiring any
+`?id=` redirect
+
+|10 |Fare Matrix field reads as `null` despite record existing
+|`getValue('fare_single')` returns null, `getRowCount()` shows 1 |The
+table’s actual column name is `fare_single_journey`, not `fare_single` -
+the field’s technical name didn’t auto-derive the way expected from its
+label |Dump `sys_dictionary` for the table to confirm real column names
+before writing queries
+
+|11 |Landing/Booking widget’s redirect intermittently doesn’t navigate
+|URL sometimes changes, page content doesn’t update
+|`$window.location.href = '...'` (property assignment) is unreliable
+inside Angular’s digest cycle |Use `$window.location.assign(fullPath)`
+instead, with a full `/metro?id=...` path
+
+|12 |Widget shows raw `{{ }}` mustache syntax instead of evaluated
+values |Angular template fails to compile |A controller function
+(`c.calculateFare`) was called before it was defined (plain assignment,
+not hoisted) - threw a JS error that halted the rest of controller
+execution |Define all `c.xxx = function(){...}` assignments before any
+code that calls them
+
+|13 |Fare submits and inserts a phantom record even when travel date is
+invalid |Rejected booking still created a table row |Date validation was
+placed after `bgr.insert()` instead of before it |Move all validation
+checks before any `GlideRecord.insert()` call, with an early `return`
+
+|14 |Ticket redirects with `ticket=null`/`ticket=undefined`
+|Confirmation page shows ``Ticket not found'' |The client controller’s
+`.then()` handler didn’t check for `response.data.error` before
+redirecting, so it redirected even on a server-side rejection |Always
+check `response.data.error` in the `.then()` callback before using the
+returned ID
+
+|15 |Business Rule appears configured correctly but never fires |No
+debug logs appear at all |List view was filtered in a way that hid the
+actual (correct, active) rule record, giving a false impression it
+didn’t exist |Clear all list filters and re-check before concluding a
+record is missing
+
+|16 |Scoped `GlideEmailOutbound` methods repeatedly ``not found''
+|`.save()`, `.setContentType()`, and eventually `.send()` all threw
+`Cannot find function ... in object ScopedEmailOutbound` |The scoped-app
+email API surface is more restricted than the documented global-scope
+API - not all standard methods exist on the scoped wrapper object |Still
+being resolved - see ``Current Status - Email Notification'' above;
+direct `sys_email` insert or event-driven Notification are the working
+paths being pursued
+|===
+
+'''''
+
+== Appendix B - Actual Table & Artifact Reference
+
+[width="100%",cols="50%,50%",options="header",]
+|===
+|Artifact |Actual Name
+|Application scope |`x_1989394_metro_0`
+
+|Station Details |`x_1989394_metro_0_station_details`
+
+|Passenger Type |`x_1989394_metro_0_passenger_type`
+
+|Fare Matrix (legacy) |`x_1989394_metro_0_fare_matrix`
+
+|Metro Ticket Booking |`x_1989394_metro_0_metro_ticket_booking`
+
+|Payment Transaction |`x_1989394_metro_0_payment_transaction`
+
+|Ticket Validation Log |`x_1989394_metro_0_ticket_validation_log`
+
+|Service Portal |`/metro`
+
+|Book Ticket Page ID |`book_metro_ticket` (confirmed)
+
+|Confirmation Page ID |`metro_confirmation` (as used in current widget
+redirects - reconfirm directly on the record before relying on it
+further)
+
+|Business Rules |Fare Matrix Auto-Mirror (legacy); Auto-Generate Ticket
+Number; Send Ticket Confirmation Email (in progress)
+|===
