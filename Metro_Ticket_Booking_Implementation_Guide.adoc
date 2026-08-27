@@ -1108,7 +1108,7 @@ the way expected - only an ``Email Access Restrictions'' related list
 was found under Advanced view
 |===
 
-=== Most promising remaining approach (not yet completed)
+=== Most promising remaining approach
 
 Route through a custom *Event* (`x_1989394_metro_0.ticket_booked`,
 queued via `gs.eventQueue()` from the Business Rule, passing the typed
